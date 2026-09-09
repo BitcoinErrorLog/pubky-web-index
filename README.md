@@ -9,6 +9,12 @@ Sources:
 - URLs posted on Bluesky (Jetstream)
 - Common Crawl CDX (optional)
 
+## Status (2026-09-09)
+
+The tag-writing path here publishes under `/pub/pubky.app/tags/`. On current upstream pubky-nexus (universal tags, PR #777 merged), tags in that folder are ordinary pubky.app tags and do **not** create `Resource` nodes. Only tags under another app folder (e.g. `/pub/jeb.pubky.app/tags/`) become universal tags on external resources. Do not use this repo to seed Nexus external resources.
+
+Resource seeding now lives in the Jeb bot (`pubky-ai-bot-jeb`, resources CLI). The ~133k crawled rows in the local SQLite index are kept only as a candidate pool for Jeb's "links shared on Pubky" adapter, re-ranked by current engagement; they are never bulk-published.
+
 ## Build
 
 ```sh
