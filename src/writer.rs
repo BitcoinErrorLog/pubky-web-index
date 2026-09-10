@@ -9,6 +9,10 @@ use serde_json;
 use crate::config::HomeserverConfig;
 use crate::link_post::{post_path, LinkPost};
 
+const PROFILE_WRITE_SCOPE: &str = "/pub/pubky.app/profile.json";
+const POSTS_WRITE_SCOPE: &str = "/pub/pubky.app/posts/";
+const TAGS_WRITE_SCOPE: &str = "/pub/pubky.app/tags/";
+
 pub struct PubkyWriter {
     mode: WriterMode,
     pubkey_str: String,
@@ -92,12 +96,7 @@ impl PubkyWriter {
         let signup_url = format!("{}/signup", base);
         let session_url = format!("{}/session", base);
 
-        let make_token = || {
-            let caps = pubky::Capabilities::builder()
-                .cap(pubky::Capability::root())
-                .finish();
-            pubky::AuthToken::sign(keypair, caps).serialize()
-        };
+        let make_token = || direct_auth_token(keypair);
 
         let resp = client
             .post(&session_url)
@@ -335,3 +334,19 @@ impl PubkyWriter {
         Ok(())
     }
 }
+
+fn direct_capabilities() -> pubky::Capabilities {
+    pubky::Capabilities::builder()
+        .cap(pubky::Capability::write(PROFILE_WRITE_SCOPE))
+        .cap(pubky::Capability::write(POSTS_WRITE_SCOPE))
+        .cap(pubky::Capability::write(TAGS_WRITE_SCOPE))
+        .finish()
+}
+
+fn direct_auth_token(keypair: &Keypair) -> Vec<u8> {
+    pubky::AuthToken::sign(keypair, direct_capabilities()).serialize()
+}
+
+#[cfg(test)]
+#[path = "writer_tests.rs"]
+mod tests;
