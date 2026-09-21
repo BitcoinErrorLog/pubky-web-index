@@ -2,6 +2,7 @@
 name = "pubky-web-index"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
 description = "Web indexing service for Pubky — crawls URLs and publishes them as link posts"
 
 [dependencies]
