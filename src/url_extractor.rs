@@ -1,5 +1,7 @@
 use regex::Regex;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::LazyLock;
+use url::{Host, Url};
 
 use crate::metadata::normalize_url;
 
@@ -21,23 +23,72 @@ pub fn extract_urls(text: &str) -> Vec<String> {
         .collect()
 }
 
-fn is_excluded_url(url: &str) -> bool {
-    let dominated_by = [
-        "localhost",
-        "127.0.0.1",
-        "0.0.0.0",
-        "10.",
-        "192.168.",
-        "172.16.",
-    ];
+pub fn is_excluded_url(url: &str) -> bool {
+    let Ok(parsed) = Url::parse(url) else {
+        return true;
+    };
 
-    for pattern in &dominated_by {
-        if url.contains(pattern) {
-            return true;
-        }
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return true;
     }
 
-    false
+    match parsed.host() {
+        Some(Host::Domain(domain)) => is_excluded_domain(domain),
+        Some(Host::Ipv4(ip)) => is_excluded_ipv4(ip),
+        Some(Host::Ipv6(ip)) => is_excluded_ipv6(ip),
+        None => true,
+    }
+}
+
+pub fn is_excluded_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_excluded_ipv4(v4),
+        IpAddr::V6(v6) => is_excluded_ipv6(v6),
+    }
+}
+
+fn is_excluded_domain(domain: &str) -> bool {
+    let host = domain.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() || !host.contains('.') {
+        return true;
+    }
+
+    host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+}
+
+fn is_excluded_ipv4(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    let is_cgnat = octets[0] == 100 && (octets[1] & 0xc0) == 64;
+    let is_this_network = octets[0] == 0;
+
+    ip.is_private()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        || ip.is_documentation()
+        || is_cgnat
+        || is_this_network
+}
+
+fn is_excluded_ipv6(ip: Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped().or_else(|| ip.to_ipv4()) {
+        return is_excluded_ipv4(v4);
+    }
+
+    let seg0 = ip.segments()[0];
+    let is_unique_local = (seg0 & 0xfe00) == 0xfc00;
+    let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || is_unique_local
+        || is_link_local
 }
 
 #[cfg(test)]
@@ -76,16 +127,49 @@ mod tests {
 
     #[test]
     fn test_excludes_localhost() {
-        let text = "Running at http://localhost:3000/test";
+        let text = "Running at http://localhost:3000/test and http://api.localhost/v1";
         let urls = extract_urls(text);
         assert!(urls.is_empty());
     }
 
     #[test]
     fn test_excludes_private_ips() {
-        let text = "Dev: http://192.168.1.1/admin";
-        let urls = extract_urls(text);
-        assert!(urls.is_empty());
+        let cases = [
+            "http://10.0.0.1/admin",
+            "http://192.168.1.1/admin",
+            "http://172.16.0.1/panel",
+            "http://172.20.10.2/panel",
+            "http://172.31.255.254/panel",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://100.64.0.1/cgnat",
+            "http://127.0.0.1:8080/health",
+            "http://0.0.0.0:8080/",
+            "http://[::1]:8080/health",
+            "http://[fc00::1]/ula",
+            "http://[fe80::1]/link",
+            "http://[::ffff:10.0.0.1]/mapped",
+            "http://intranet/docs",
+            "http://printer.local/status",
+            "http://service.internal/api",
+        ];
+        for url in cases {
+            assert!(is_excluded_url(url), "expected excluded: {}", url);
+        }
+    }
+
+    #[test]
+    fn test_allows_public_urls_containing_numeric_or_localhost_substrings() {
+        let cases = [
+            "https://example.com/releases/v10.2.0",
+            "https://github.com/org/repo/releases/tag/v1.10.0",
+            "https://example.com/2026.10.01/notes",
+            "https://example.com/docs?ref=localhost&ver=192.168.1",
+            "https://172.32.0.1/public-page",
+        ];
+        for url in cases {
+            assert!(!is_excluded_url(url), "expected allowed: {}", url);
+            assert_eq!(extract_urls(&format!("See {}", url)), vec![url]);
+        }
     }
 
     #[test]
