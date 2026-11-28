@@ -13,7 +13,11 @@ use std::path::PathBuf;
 use config::Config;
 use link_post::{create_timestamp_id, extract_tags, LinkPost, PubkyTag};
 use metadata::{fetch_and_extract, normalize_url, PageMetadata};
+use std::future::Future;
 use store::UrlStore;
+use url_extractor::is_excluded_url;
+
+const FAILURE_COOLDOWN_SECS: i64 = 3600;
 
 #[derive(Parser)]
 #[command(name = "pubky-web-index", about = "Index the web into Pubky")]
@@ -197,6 +201,9 @@ async fn run_bluesky_local(config: &Config, max_urls: usize) -> anyhow::Result<(
 async fn run_single_index(config: &Config, raw_url: &str) -> anyhow::Result<()> {
     let url =
         normalize_url(raw_url).ok_or_else(|| anyhow::anyhow!("invalid URL: {}", raw_url))?;
+    if is_excluded_url(&url) {
+        anyhow::bail!("excluded URL: {}", url);
+    }
 
     tracing::info!(url = %url, "indexing single URL");
 
@@ -206,7 +213,7 @@ async fn run_single_index(config: &Config, raw_url: &str) -> anyhow::Result<()> 
         anyhow::bail!("page has no usable title: {}", url);
     }
 
-    let effective = meta.effective_url().to_string();
+    let effective = resolve_effective_url(&url, &meta);
     let post_id = create_timestamp_id();
     let post = LinkPost::from_metadata(&meta);
 
@@ -222,7 +229,19 @@ async fn run_single_index(config: &Config, raw_url: &str) -> anyhow::Result<()> 
     tracing::info!(json = %json, "post JSON");
 
     let store = UrlStore::open(&config.storage.db_path)?;
+    if store.has_url(&effective)? {
+        if effective != url {
+            store.record_alias(&url, &effective)?;
+        }
+        tracing::info!(url = %effective, "already indexed");
+        return Ok(());
+    }
+
     store_metadata(&store, &effective, &post_id, &meta, "direct")?;
+    if effective != url {
+        store.record_alias(&url, &effective)?;
+    }
+    store.clear_failure(&url)?;
 
     tracing::info!(url = %effective, post_id = %post_id, "indexed locally");
     Ok(())
@@ -255,19 +274,35 @@ fn run_stats(config: &Config) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Index URLs locally: fetch metadata, store in SQLite. No homeserver involved.
-async fn index_urls_locally(
+fn resolve_effective_url(raw_normalized: &str, meta: &PageMetadata) -> String {
+    match normalize_url(meta.effective_url()) {
+        Some(candidate) if !is_excluded_url(&candidate) => candidate,
+        _ => raw_normalized.to_string(),
+    }
+}
+
+async fn process_url_batch<FFetch, FetchFut, FPublish, PublishFut>(
     store: &UrlStore,
     urls: &[String],
     source: &str,
-    config: &Config,
-) -> anyhow::Result<u64> {
+    max_urls: usize,
+    delay_ms: u64,
+    cooldown_secs: i64,
+    mut fetch_fn: FFetch,
+    mut publish_fn: FPublish,
+) -> anyhow::Result<u64>
+where
+    FFetch: FnMut(String) -> FetchFut,
+    FetchFut: Future<Output = anyhow::Result<PageMetadata>>,
+    FPublish: FnMut(String, PageMetadata) -> PublishFut,
+    PublishFut: Future<Output = anyhow::Result<()>>,
+{
     let mut indexed = 0u64;
     let mut skipped = 0u64;
     let mut failed = 0u64;
 
     for raw_url in urls {
-        if indexed >= config.crawl.max_urls as u64 {
+        if indexed >= max_urls as u64 {
             tracing::info!("reached max_urls limit");
             break;
         }
@@ -276,19 +311,43 @@ async fn index_urls_locally(
             continue;
         };
 
-        if store.has_url(&url)? {
+        if is_excluded_url(&url) {
             skipped += 1;
             continue;
         }
 
-        match fetch_and_extract(&url).await {
+        if store.has_url(&url)? || store.is_in_failure_cooldown(&url, cooldown_secs)? {
+            skipped += 1;
+            continue;
+        }
+
+        match fetch_fn(url.clone()).await {
             Ok(meta) if meta.is_usable() => {
-                let effective = meta.effective_url().to_string();
+                let effective = resolve_effective_url(&url, &meta);
+                if store.has_url(&effective)? {
+                    if effective != url {
+                        store.record_alias(&url, &effective)?;
+                    }
+                    store.clear_failure(&url)?;
+                    skipped += 1;
+                    continue;
+                }
+
                 let post_id = create_timestamp_id();
+                if let Err(e) = publish_fn(post_id.clone(), meta.clone()).await {
+                    tracing::error!(url = %url, error = %e, "failed to publish");
+                    failed += 1;
+                    continue;
+                }
+
                 store_metadata(store, &effective, &post_id, &meta, source)?;
+                if effective != url {
+                    store.record_alias(&url, &effective)?;
+                }
+                store.clear_failure(&url)?;
                 indexed += 1;
 
-                if indexed % 10 == 0 || indexed <= 3 {
+                if indexed % 50 == 0 || indexed <= 5 {
                     tracing::info!(
                         indexed,
                         skipped,
@@ -298,21 +357,45 @@ async fn index_urls_locally(
                         "progress"
                     );
                 }
+
+                if delay_ms > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                }
             }
             Ok(_) => {
+                let _ = store.record_failure(&url, "no usable title");
                 failed += 1;
             }
             Err(e) => {
                 tracing::debug!(url = %url, error = %e, "fetch failed");
+                let _ = store.record_failure(&url, &e.to_string());
                 failed += 1;
             }
         }
-
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
 
-    tracing::info!(indexed, skipped, failed, source, "local indexing batch complete");
+    tracing::info!(indexed, skipped, failed, source, "batch complete");
     Ok(indexed)
+}
+
+/// Index URLs locally: fetch metadata, store in SQLite. No homeserver involved.
+async fn index_urls_locally(
+    store: &UrlStore,
+    urls: &[String],
+    source: &str,
+    config: &Config,
+) -> anyhow::Result<u64> {
+    process_url_batch(
+        store,
+        urls,
+        source,
+        config.crawl.max_urls,
+        100,
+        FAILURE_COOLDOWN_SECS,
+        |url| async move { fetch_and_extract(&url).await },
+        |_post_id, _meta| async { Ok(()) },
+    )
+    .await
 }
 
 /// Shared logic for publishing to a homeserver (used by run, crawl commands).
@@ -326,86 +409,46 @@ async fn publish_url_batch(
     if let Some(w) = writer {
         tracing::info!(pubkey = %w.pubkey(), source, total_urls = urls.len(), "starting batch publish");
     }
-    let mut indexed = 0u64;
-    let mut skipped = 0u64;
 
-    for raw_url in urls {
-        if indexed >= config.crawl.max_urls as u64 {
-            tracing::info!("reached max_urls limit");
-            break;
-        }
-
-        let Some(url) = normalize_url(raw_url) else {
-            continue;
-        };
-
-        if store.has_url(&url)? {
-            skipped += 1;
-            continue;
-        }
-
-        match fetch_and_extract(&url).await {
-            Ok(meta) if meta.is_usable() => {
-                let effective = meta.effective_url().to_string();
-                let post_id = create_timestamp_id();
+    process_url_batch(
+        store,
+        urls,
+        source,
+        config.crawl.max_urls,
+        config.crawl.write_delay_ms,
+        FAILURE_COOLDOWN_SECS,
+        |url| async move { fetch_and_extract(&url).await },
+        |post_id, meta| async move {
+            if let Some(w) = writer {
                 let post = LinkPost::from_metadata(&meta);
+                w.publish_link_post(&post_id, &post).await?;
 
-                if let Some(w) = writer {
-                    if let Err(e) = w.publish_link_post(&post_id, &post).await {
-                        tracing::error!(url = %url, error = %e, "failed to publish");
-                        continue;
-                    }
+                let tag_labels = extract_tags(&meta);
+                let post_uri = format!("pubky://{}/pub/pubky.app/posts/{}", w.pubkey(), post_id);
+                let now_micros = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_micros() as i64;
 
-                    let tag_labels = extract_tags(&meta);
-                    let post_uri = format!("pubky://{}/pub/pubky.app/posts/{}", w.pubkey(), post_id);
-                    let now_micros = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap()
-                        .as_micros() as i64;
-
-                    for label in &tag_labels {
-                        let tag = PubkyTag {
-                            uri: post_uri.clone(),
-                            label: label.clone(),
-                            created_at: now_micros,
-                        };
-                        if let Err(e) = w.publish_tag(&tag).await {
-                            tracing::warn!(label = %label, error = %e, "failed to publish tag");
-                        }
-                    }
-
-                    if !tag_labels.is_empty() {
-                        tracing::debug!(tags = ?tag_labels, "published {} tags", tag_labels.len());
+                for label in &tag_labels {
+                    let tag = PubkyTag {
+                        uri: post_uri.clone(),
+                        label: label.clone(),
+                        created_at: now_micros,
+                    };
+                    if let Err(e) = w.publish_tag(&tag).await {
+                        tracing::warn!(label = %label, error = %e, "failed to publish tag");
                     }
                 }
 
-                store_metadata(store, &effective, &post_id, &meta, source)?;
-                indexed += 1;
-
-                if indexed % 50 == 0 || indexed <= 5 {
-                    tracing::info!(
-                        indexed,
-                        skipped,
-                        url = %effective,
-                        title = ?meta.title,
-                        "progress"
-                    );
+                if !tag_labels.is_empty() {
+                    tracing::debug!(tags = ?tag_labels, "published {} tags", tag_labels.len());
                 }
-
-                tokio::time::sleep(std::time::Duration::from_millis(
-                    config.crawl.write_delay_ms,
-                ))
-                .await;
             }
-            Ok(_) => {}
-            Err(e) => {
-                tracing::debug!(url = %url, error = %e, "fetch failed");
-            }
-        }
-    }
-
-    tracing::info!(indexed, skipped, source, "batch complete");
-    Ok(indexed)
+            Ok(())
+        },
+    )
+    .await
 }
 
 async fn run_daemon(config: &Config) -> anyhow::Result<()> {
@@ -540,4 +583,345 @@ fn store_metadata(
         meta.language.as_deref(),
         source,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    fn temp_store(label: &str) -> (UrlStore, PathBuf) {
+        let path = std::env::temp_dir().join(format!(
+            "pubky-web-index-main-{}-{}.db",
+            label,
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        (UrlStore::open(&path).unwrap(), path)
+    }
+
+    #[tokio::test]
+    async fn canonical_url_does_not_republish_on_subsequent_cycles() {
+        let (store, path) = temp_store("canonical-loop");
+        let fetch_count = Arc::new(AtomicUsize::new(0));
+        let publish_count = Arc::new(AtomicUsize::new(0));
+
+        let urls = vec!["https://example.com/article?utm_source=feed".to_string()];
+
+        let fc = fetch_count.clone();
+        let pc = publish_count.clone();
+        let n1 = process_url_batch(
+            &store,
+            &urls,
+            "direct",
+            10,
+            0,
+            3600,
+            move |u| {
+                let fc = fc.clone();
+                async move {
+                    fc.fetch_add(1, Ordering::SeqCst);
+                    Ok(PageMetadata {
+                        url: u,
+                        canonical_url: Some("https://example.com/article".to_string()),
+                        title: Some("Article".to_string()),
+                        description: None,
+                        image_url: None,
+                        site_name: None,
+                        language: Some("en".to_string()),
+                    })
+                }
+            },
+            move |_id, _meta| {
+                let pc = pc.clone();
+                async move {
+                    pc.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(n1, 1);
+        assert_eq!(fetch_count.load(Ordering::SeqCst), 1);
+        assert_eq!(publish_count.load(Ordering::SeqCst), 1);
+
+        // Second cycle with the exact same raw URL skips before fetching.
+        let fc = fetch_count.clone();
+        let pc = publish_count.clone();
+        let n2 = process_url_batch(
+            &store,
+            &urls,
+            "direct",
+            10,
+            0,
+            3600,
+            move |u| {
+                let fc = fc.clone();
+                async move {
+                    fc.fetch_add(1, Ordering::SeqCst);
+                    Ok(PageMetadata {
+                        url: u,
+                        canonical_url: Some("https://example.com/article".to_string()),
+                        title: Some("Article".to_string()),
+                        description: None,
+                        image_url: None,
+                        site_name: None,
+                        language: Some("en".to_string()),
+                    })
+                }
+            },
+            move |_id, _meta| {
+                let pc = pc.clone();
+                async move {
+                    pc.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(n2, 0);
+        assert_eq!(fetch_count.load(Ordering::SeqCst), 1);
+        assert_eq!(publish_count.load(Ordering::SeqCst), 1);
+
+        // A second distinct raw URL resolving to the same canonical URL must not publish a duplicate.
+        let urls_alt = vec!["https://example.com/article?utm_source=other".to_string()];
+        let fc = fetch_count.clone();
+        let pc = publish_count.clone();
+        let n3 = process_url_batch(
+            &store,
+            &urls_alt,
+            "direct",
+            10,
+            0,
+            3600,
+            move |u| {
+                let fc = fc.clone();
+                async move {
+                    fc.fetch_add(1, Ordering::SeqCst);
+                    Ok(PageMetadata {
+                        url: u,
+                        canonical_url: Some("https://example.com/article".to_string()),
+                        title: Some("Article".to_string()),
+                        description: None,
+                        image_url: None,
+                        site_name: None,
+                        language: Some("en".to_string()),
+                    })
+                }
+            },
+            move |_id, _meta| {
+                let pc = pc.clone();
+                async move {
+                    pc.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(n3, 0);
+        assert_eq!(fetch_count.load(Ordering::SeqCst), 2);
+        assert_eq!(publish_count.load(Ordering::SeqCst), 1);
+        assert!(store.has_url("https://example.com/article?utm_source=other").unwrap());
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn failed_url_respects_cooldown() {
+        let (store, path) = temp_store("failure-cooldown");
+        let fetch_count = Arc::new(AtomicUsize::new(0));
+        let urls = vec!["https://example.com/failing".to_string()];
+
+        for _ in 0..2 {
+            let fc = fetch_count.clone();
+            let indexed = process_url_batch(
+                &store,
+                &urls,
+                "direct",
+                10,
+                0,
+                3600,
+                move |_u| {
+                    let fc = fc.clone();
+                    async move {
+                        fc.fetch_add(1, Ordering::SeqCst);
+                        anyhow::bail!("simulated fetch error")
+                    }
+                },
+                |_id, _meta| async { Ok(()) },
+            )
+            .await
+            .unwrap();
+            assert_eq!(indexed, 0);
+        }
+
+        assert_eq!(fetch_count.load(Ordering::SeqCst), 1);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn redirect_target_alias_prevents_refetch_and_republish() {
+        let (store, path) = temp_store("redirect-alias");
+        let fetch_count = Arc::new(AtomicUsize::new(0));
+        let publish_count = Arc::new(AtomicUsize::new(0));
+
+        let raw_urls = vec!["https://short.example/abc".to_string()];
+        let fc = fetch_count.clone();
+        let pc = publish_count.clone();
+        let n1 = process_url_batch(
+            &store,
+            &raw_urls,
+            "direct",
+            10,
+            0,
+            3600,
+            move |_u| {
+                let fc = fc.clone();
+                async move {
+                    fc.fetch_add(1, Ordering::SeqCst);
+                    Ok(PageMetadata {
+                        url: "https://example.com/final-destination".to_string(),
+                        canonical_url: None,
+                        title: Some("Destination".to_string()),
+                        description: None,
+                        image_url: None,
+                        site_name: None,
+                        language: Some("en".to_string()),
+                    })
+                }
+            },
+            move |_id, _meta| {
+                let pc = pc.clone();
+                async move {
+                    pc.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(n1, 1);
+        assert!(store.has_url("https://short.example/abc").unwrap());
+        assert!(store.has_url("https://example.com/final-destination").unwrap());
+
+        // Re-crawling either the raw short URL or the final destination URL skips both fetch and publish.
+        let both = vec![
+            "https://short.example/abc".to_string(),
+            "https://example.com/final-destination".to_string(),
+        ];
+        let fc = fetch_count.clone();
+        let pc = publish_count.clone();
+        let n2 = process_url_batch(
+            &store,
+            &both,
+            "direct",
+            10,
+            0,
+            3600,
+            move |_u| {
+                let fc = fc.clone();
+                async move {
+                    fc.fetch_add(1, Ordering::SeqCst);
+                    anyhow::bail!("must not re-fetch aliased or redirected URL")
+                }
+            },
+            move |_id, _meta| {
+                let pc = pc.clone();
+                async move {
+                    pc.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(n2, 0);
+        assert_eq!(fetch_count.load(Ordering::SeqCst), 1);
+        assert_eq!(publish_count.load(Ordering::SeqCst), 1);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn transient_publish_failure_does_not_cooldown_and_retries_cleanly() {
+        let (store, path) = temp_store("transient-publish");
+        let publish_attempts = Arc::new(AtomicUsize::new(0));
+        let urls = vec!["https://example.com/transient".to_string()];
+
+        // First attempt fails at publish; must NOT record a fetch-failure cooldown.
+        let pa = publish_attempts.clone();
+        let n1 = process_url_batch(
+            &store,
+            &urls,
+            "direct",
+            10,
+            0,
+            3600,
+            |u| async move {
+                Ok(PageMetadata {
+                    url: u,
+                    canonical_url: None,
+                    title: Some("Transient".to_string()),
+                    description: None,
+                    image_url: None,
+                    site_name: None,
+                    language: Some("en".to_string()),
+                })
+            },
+            move |_id, _meta| {
+                let pa = pa.clone();
+                async move {
+                    pa.fetch_add(1, Ordering::SeqCst);
+                    anyhow::bail!("simulated transient homeserver error")
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(n1, 0);
+        assert!(!store.is_in_failure_cooldown("https://example.com/transient", 3600).unwrap());
+
+        // Second attempt immediately retries and succeeds.
+        let pa = publish_attempts.clone();
+        let n2 = process_url_batch(
+            &store,
+            &urls,
+            "direct",
+            10,
+            0,
+            3600,
+            |u| async move {
+                Ok(PageMetadata {
+                    url: u,
+                    canonical_url: None,
+                    title: Some("Transient".to_string()),
+                    description: None,
+                    image_url: None,
+                    site_name: None,
+                    language: Some("en".to_string()),
+                })
+            },
+            move |_id, _meta| {
+                let pa = pa.clone();
+                async move {
+                    pa.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(n2, 1);
+        assert_eq!(publish_attempts.load(Ordering::SeqCst), 2);
+        assert!(store.has_url("https://example.com/transient").unwrap());
+        let _ = std::fs::remove_file(&path);
+    }
 }
