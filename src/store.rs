@@ -1,7 +1,8 @@
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Clone)]
 pub struct UrlStore {
@@ -46,7 +47,18 @@ impl UrlStore {
             CREATE INDEX IF NOT EXISTS idx_urls_source ON urls(source);
             CREATE INDEX IF NOT EXISTS idx_urls_published ON urls(published_at);
             CREATE INDEX IF NOT EXISTS idx_urls_language ON urls(language);
-            CREATE INDEX IF NOT EXISTS idx_urls_domain ON urls(domain);",
+            CREATE INDEX IF NOT EXISTS idx_urls_domain ON urls(domain);
+            CREATE TABLE IF NOT EXISTS url_aliases (
+                raw_url TEXT PRIMARY KEY,
+                canonical_url TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+            CREATE INDEX IF NOT EXISTS idx_url_aliases_canonical ON url_aliases(canonical_url);
+            CREATE TABLE IF NOT EXISTS failed_urls (
+                url TEXT PRIMARY KEY,
+                failed_at INTEGER NOT NULL,
+                error TEXT NOT NULL DEFAULT ''
+            );",
         )?;
 
         Ok(Self {
@@ -56,12 +68,71 @@ impl UrlStore {
 
     pub fn has_url(&self, url: &str) -> anyhow::Result<bool> {
         let conn = self.conn.lock().unwrap();
-        let count: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM urls WHERE url = ?1",
+        let exists: i64 = conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM urls WHERE url = ?1
+                UNION
+                SELECT 1 FROM url_aliases WHERE raw_url = ?1
+            )",
             params![url],
             |row| row.get(0),
         )?;
-        Ok(count > 0)
+        Ok(exists != 0)
+    }
+
+    pub fn record_alias(&self, raw_url: &str, canonical_url: &str) -> anyhow::Result<()> {
+        if raw_url == canonical_url {
+            return Ok(());
+        }
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO url_aliases (raw_url, canonical_url) VALUES (?1, ?2)",
+            params![raw_url, canonical_url],
+        )?;
+        Ok(())
+    }
+
+    pub fn record_failure(&self, url: &str, error: &str) -> anyhow::Result<()> {
+        self.record_failure_at(url, error, current_unix_secs())
+    }
+
+    pub fn record_failure_at(&self, url: &str, error: &str, now_secs: i64) -> anyhow::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO failed_urls (url, failed_at, error) VALUES (?1, ?2, ?3)",
+            params![url, now_secs, error],
+        )?;
+        Ok(())
+    }
+
+    pub fn is_in_failure_cooldown(&self, url: &str, cooldown_secs: i64) -> anyhow::Result<bool> {
+        self.is_in_failure_cooldown_at(url, cooldown_secs, current_unix_secs())
+    }
+
+    pub fn is_in_failure_cooldown_at(
+        &self,
+        url: &str,
+        cooldown_secs: i64,
+        now_secs: i64,
+    ) -> anyhow::Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let failed_at: Option<i64> = conn
+            .query_row(
+                "SELECT failed_at FROM failed_urls WHERE url = ?1",
+                params![url],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(match failed_at {
+            Some(ts) => now_secs.saturating_sub(ts) < cooldown_secs,
+            None => false,
+        })
+    }
+
+    pub fn clear_failure(&self, url: &str) -> anyhow::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM failed_urls WHERE url = ?1", params![url])?;
+        Ok(())
     }
 
     pub fn insert_url(
@@ -166,14 +237,33 @@ impl UrlStore {
     }
 }
 
+fn current_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn unique_test_db(name: &str) -> PathBuf {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "pubky-web-index-test-{}-{}-{}.db",
+            name,
+            std::process::id(),
+            id
+        ))
+    }
 
     #[test]
     fn test_store_operations() {
-        let path = PathBuf::from("/tmp/pubky-web-index-test.db");
+        let path = unique_test_db("ops");
         let _ = std::fs::remove_file(&path);
 
         let store = UrlStore::open(&path).unwrap();
@@ -198,6 +288,52 @@ mod tests {
 
         let recent = store.recent(10).unwrap();
         assert_eq!(recent.len(), 1);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_alias_and_failure_cooldown() {
+        let path = unique_test_db("alias-cooldown");
+        let _ = std::fs::remove_file(&path);
+
+        let store = UrlStore::open(&path).unwrap();
+
+        store
+            .insert_url(
+                "https://example.com/canonical",
+                "POST1",
+                Some("Title"),
+                None,
+                None,
+                None,
+                Some("example.com"),
+                Some("en"),
+                "direct",
+            )
+            .unwrap();
+        store
+            .record_alias("https://example.com/raw?utm=1", "https://example.com/canonical")
+            .unwrap();
+
+        assert!(store.has_url("https://example.com/canonical").unwrap());
+        assert!(store.has_url("https://example.com/raw?utm=1").unwrap());
+        assert_eq!(store.count().unwrap(), 1);
+
+        store
+            .record_failure_at("https://example.com/broken", "HTTP 500", 1_000)
+            .unwrap();
+        assert!(store
+            .is_in_failure_cooldown_at("https://example.com/broken", 3600, 1_100)
+            .unwrap());
+        assert!(!store
+            .is_in_failure_cooldown_at("https://example.com/broken", 3600, 4_600)
+            .unwrap());
+
+        store.clear_failure("https://example.com/broken").unwrap();
+        assert!(!store
+            .is_in_failure_cooldown_at("https://example.com/broken", 3600, 1_100)
+            .unwrap());
 
         let _ = std::fs::remove_file(&path);
     }

@@ -20,3 +20,9 @@ fn direct_token_contains_exact_write_scopes() {
         .capabilities()
         .contains(&pubky::Capability::write(TAGS_WRITE_SCOPE)));
 }
+
+#[test]
+fn direct_http_client_builds_for_mainnet_and_testnet() {
+    assert!(build_direct_http_client(false).is_ok());
+    assert!(build_direct_http_client(true).is_ok());
+}

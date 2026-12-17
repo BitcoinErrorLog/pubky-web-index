@@ -88,9 +88,7 @@ impl PubkyWriter {
     ) -> anyhow::Result<Self> {
         tracing::info!(url = %direct_url, "connecting directly to homeserver (bypassing pkarr)");
 
-        let client = reqwest::Client::builder()
-            .danger_accept_invalid_certs(true)
-            .build()?;
+        let client = build_direct_http_client(config.testnet)?;
 
         let base = direct_url.trim_end_matches('/');
         let signup_url = format!("{}/signup", base);
@@ -333,6 +331,14 @@ impl PubkyWriter {
         tracing::debug!(label = %tag.label, "published tag");
         Ok(())
     }
+}
+
+fn build_direct_http_client(testnet: bool) -> anyhow::Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder();
+    if testnet {
+        builder = builder.danger_accept_invalid_certs(true);
+    }
+    Ok(builder.build()?)
 }
 
 fn direct_capabilities() -> pubky::Capabilities {
